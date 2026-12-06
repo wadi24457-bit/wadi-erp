@@ -10,6 +10,13 @@
 <meta name="description" content="WADI — نظام متكامل لإدارة التجارة والاستيراد والتصدير والتوريدات. محاسبة، مخازن، مبيعات، مشتريات، موظفين وتقارير.">
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
+<script id="sw-boot">
+/* keep the app openable with no connection: register early and take control once */
+if('serviceWorker' in navigator){
+  navigator.serviceWorker.register('sw.js',{updateViaCache:'none'}).catch(function(){});
+  navigator.serviceWorker.addEventListener('controllerchange',function(){ if(!sessionStorage.getItem('sw-ctl')){ sessionStorage.setItem('sw-ctl','1'); location.reload(); } });
+}
+</script>
 <link rel="stylesheet" href="styles.css?v=20">
 </head>
 <body>
