@@ -1,23 +1,60 @@
-const CACHE = 'wadi-erp-v19';
-const ASSETS = ['./', 'index.html', 'styles.css', 'app.js', 'icon.svg', 'manifest.json'];
-self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS))); self.skipWaiting(); });
-self.addEventListener('activate', e => {
-  e.waitUntil((async () => {
-    const keys = await caches.keys();
-    await Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k)));
-    await clients.claim();
-  })());
+/* WADI ERP service worker: keeps the app itself available with no connection.
+ * Data lives in IndexedDB (see src/offline.js); this only caches the shell.
+ */
+const V = 'wadi-erp-v20';
+const CORE = [
+  './',
+  './index.html',
+  './app.js',
+  './styles.css',
+  './manifest.json',
+  './icon.svg',
+  './fonts/Cairo.ttf'
+];
+
+self.addEventListener('install', e => {
+  e.waitUntil(
+    caches.open(V)
+      .then(c => Promise.all(CORE.map(u => c.add(u).catch(() => {}))))
+      .then(() => self.skipWaiting())
+  );
 });
+
+self.addEventListener('activate', e => {
+  e.waitUntil(
+    caches.keys()
+      .then(ks => Promise.all(ks.filter(k => k !== V).map(k => caches.delete(k))))
+      .then(() => self.clients.claim())
+  );
+});
+
+function put(req, res) {
+  const copy = res.clone();
+  caches.open(V).then(c => c.put(req, copy)).catch(() => {});
+}
+
 self.addEventListener('fetch', e => {
-  const u = new URL(e.request.url);
-  if (u.hostname.includes('supabase')) return;
-  if (e.request.method !== 'GET') return;
-  // network-first: always pick up new deployments; fall back to cache offline
+  const req = e.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== location.origin) return; // supabase calls go straight to the network
+
+  if (req.mode === 'navigate') {
+    e.respondWith(
+      fetch(req)
+        .then(r => { if (r && r.ok) put(req, r.clone()); return r; })
+        .catch(() => caches.match(req, { ignoreSearch: true })
+          .then(hit => hit || caches.match('./index.html', { ignoreSearch: true })))
+    );
+    return;
+  }
+
   e.respondWith(
-    fetch(e.request,{cache:'no-cache'}).then(r => {
-      const copy = r.clone();
-      caches.open(CACHE).then(c => c.put(e.request, copy));
-      return r;
-    }).catch(() => caches.match(e.request))
+    caches.match(req, { ignoreSearch: true }).then(hit => {
+      const net = fetch(req)
+        .then(r => { if (r && r.ok) put(req, r.clone()); return r; })
+        .catch(() => hit);
+      return hit || net;
+    })
   );
 });

@@ -1,8 +1,9 @@
 import { createClient } from '@supabase/supabase-js';
+import { wrapClient } from './src/offline.js';
 
 const SUPA_URL = 'https://bfwsjxrwvagwijlemkuf.supabase.co';
 const SUPA_KEY = 'sb_publishable_HQdNANQGqQYgH98nqZhtCQ_D_cvs45V';
-export const sb = createClient(SUPA_URL, SUPA_KEY);
+export const sb = wrapClient(createClient(SUPA_URL, SUPA_KEY));
 
 const $ = (s, el=document) => el.querySelector(s);
 const app = document.getElementById('app');
@@ -38,9 +39,12 @@ const bumpIdle = () => { clearTimeout(idleT); if(!session) return; idleT = setTi
 async function boot(){
   const { data } = await sb.auth.getSession();
   session = data.session;
-  sb.auth.onAuthStateChange((_e, s) => { session = s; if(!s){ profile=null; render(); } });
+  window.__wadiUid = (session && session.user && session.user.id) || null;
+  sb.auth.onAuthStateChange((_e, s) => { session = s; window.__wadiUid = (s && s.user && s.user.id) || null; if(!s){ profile=null; render(); } });
   render();
 }
+// offline layer finished replaying queued writes: show the server's version
+window.addEventListener('wadi:sync-done', () => { if(session && profile) render(); });
 
 async function loadProfile(){
   if(!session) return null;
@@ -73,6 +77,7 @@ function loginView(){
   </div></div>`;
   $('#loginForm').onsubmit = async e => {
     e.preventDefault();
+    if(!navigator.onLine){ $('#msg').innerHTML = `<div class="msg err">مفيش نت. أول دخول لازم يكون والنت شغال، وبعد كده التطبيق يفتح من غير نت.</div>`; return; }
     const until = +(sessionStorage.getItem('wadi_lu')||0);
     if(Date.now() < until){ $('#msg').innerHTML = `<div class="msg err">محاولات كثيرة. انتظر ${Math.ceil((until-Date.now())/1000)} ثانية ثم جرّب تاني.</div>`; return; }
     const btn = $('#loginBtn'); btn.disabled = true; btn.textContent = '...جاري الدخول';
