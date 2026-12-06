@@ -1,7 +1,7 @@
 /* WADI ERP service worker: keeps the app itself available with no connection.
  * Data lives in IndexedDB (see src/offline.js); this only caches the shell.
  */
-const V = 'wadi-erp-v20';
+const V = 'wadi-erp-v21';
 const CORE = [
   './',
   './index.html',

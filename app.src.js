@@ -45,6 +45,7 @@ async function boot(){
 }
 // offline layer finished replaying queued writes: show the server's version
 window.addEventListener('wadi:sync-done', () => { if(session && profile) render(); });
+window.addEventListener('wadi:sync-failed', () => { if(session && profile) render(); });
 
 async function loadProfile(){
   if(!session) return null;
