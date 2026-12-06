@@ -256,8 +256,19 @@ async function optimistic(q, rec) {
   const table = q.table;
   if (q.mode === 'insert' || q.mode === 'upsert') {
     const payload = q.payload;
-    const rows = rowsOf(payload).map(r => Object.assign({}, r, { id: (r && r.id) || uuid(), created_at: (r && r.created_at) || nowISO() }));
-    if (rec) rec.q.payload = Array.isArray(payload) ? rows : rows[0];
+    const orig = rowsOf(payload);
+    // local copy: id + created_at so the row can be listed/sorted on the device
+    const rows = orig.map(r => Object.assign({}, r, { id: (r && r.id) || uuid(), created_at: (r && r.created_at) || nowISO() }));
+    // what goes to the server: the row as the app built it, plus the client id only.
+    // created_at is a server default on most tables and does not exist on child tables
+    // (invoice_lines, journal_lines, shipment_items), so sending it makes the server
+    // reject the whole insert.
+    const sent = rows.map((r, i) => {
+      const c = Object.assign({}, r);
+      if (!(orig[i] && orig[i].created_at)) delete c.created_at;
+      return c;
+    });
+    if (rec) rec.q.payload = Array.isArray(payload) ? sent : sent[0];
     await putMirror(table, rows);
     await patchCaches(table, (data, parsed) => {
       if (!Array.isArray(data)) return data;
@@ -337,6 +348,63 @@ let flushing = false;
 let currentUid = () => (window.__wadiUid || null);
 let clientRef = null;
 
+async function runQueued(it) {
+  try {
+    return (it.q.mode === 'rpc')
+      ? await clientRef.rpc(it.q.fn, it.q.payload)
+      : await realRun(clientRef, it.q);
+  } catch (e) { return { error: e }; }
+}
+
+// The server does not know a column we sent (PGRST204 / 42703): send it again without it.
+function missingColumn(err) {
+  const m = String((err && err.message) || '');
+  let hit = m.match(/Could not find the '([A-Za-z0-9_]+)' column/i);
+  if (hit) return hit[1];
+  hit = m.match(/column "?([A-Za-z0-9_]+)"? does not exist/i);
+  return hit ? hit[1] : null;
+}
+function stripColumn(payload, col) {
+  const rows = rowsOf(payload);
+  for (const r of rows) { if (r && typeof r === 'object') delete r[col]; }
+}
+
+// A write the server refused is never thrown away silently: it stays in the queue,
+// marked, and the optimistic row is pulled back out of the device copy so the app
+// cannot keep showing it as if it had been saved.
+async function dropRejected(it) {
+  if (!it || !it.q) return;
+  if (it.q.mode !== 'insert' && it.q.mode !== 'upsert') return;
+  const rows = rowsOf(it.q.payload).filter(r => r && r.id);
+  if (!rows.length) return;
+  const ids = rows.map(r => r.id);
+  const table = it.q.table;
+  try {
+    const m = await dbGet(ST_R, table);
+    if (m) { let touched = false; for (const id of ids) if (m[id]) { delete m[id]; touched = true; } if (touched) await dbPut(ST_R, m, table); }
+    await patchCaches(table, (data) => Array.isArray(data) ? data.filter(r => !(r && ids.indexOf(r.id) > -1)) : data);
+  } catch (e) { /* nothing else to do */ }
+}
+
+const WHY = {
+  '42501': 'مش مصرح بالعملية على الحساب',
+  '23503': 'مرتبط بسجل مش موجود',
+  '23502': 'فيه خانة مطلوبة ناقصة',
+  '23514': 'بيانات مرفوضة',
+  '22P02': 'قيمة غير صحيحة',
+  'PGRST204': 'خانة مش موجودة في قاعدة البيانات',
+  '42703': 'خانة مش موجودة في قاعدة البيانات',
+  '23505': 'مسجل قبل كده'
+};
+function whyAr(err) {
+  const c = String((err && err.code) || '');
+  const m = String((err && err.message) || '');
+  if (WHY[c]) return WHY[c];
+  if (/permission denied|row-level security/i.test(m)) return WHY['42501'];
+  if (/JWT|token|session/i.test(m)) return 'الجلسة انتهت - سجّل دخول تاني';
+  return 'السيرفر رفض العملية';
+}
+
 async function flush() {
   if (flushing || !navigator.onLine || !clientRef) return;
   flushing = true;
@@ -345,29 +413,34 @@ async function flush() {
     const items = (await dbAll(ST_E)).filter(x => x && x.q);
     items.sort((a, b) => a.id - b.id);
     for (const it of items) {
+      if (it.err) continue; // already reported to the user; stays until they retry or dismiss it
       if (currentUid() && it.uid && it.uid !== currentUid()) continue;
-      let res;
-      try {
-        res = (it.q.mode === 'rpc')
-          ? await clientRef.rpc(it.q.fn, it.q.payload)
-          : await realRun(clientRef, it.q);
-      } catch (e) { res = { error: e }; }
-      const err = res && res.error;
+      let res = await runQueued(it);
+      let err = res && res.error;
+      const col = err && missingColumn(err);
+      if (col) {
+        stripColumn(it.q.payload, col);
+        await dbPut(ST_E, it, it.id);
+        res = await runQueued(it);
+        err = res && res.error;
+      }
       if (!err) { await dbDel(ST_E, it.id); ok++; continue; }
       const code = err.code || '';
       const msg = String(err.message || '');
       if (code === '23505' || /duplicate key/i.test(msg)) { await dbDel(ST_E, it.id); ok++; continue; }
       if (isNetErr(err)) { stopped = true; break; }
-      // a real rejection: drop it so it cannot block the queue forever
-      await dbDel(ST_E, it.id); failed++;
-      console.warn('[wadi-offline] dropped a write the server rejected:', msg, it.q && it.q.table);
+      it.err = { code: code, message: msg, at: Date.now(), why: whyAr(err) };
+      await dbPut(ST_E, it, it.id);
+      await dropRejected(it);
+      failed++;
+      console.warn('[wadi-offline] the server refused this write, kept for review:', msg, it.q && it.q.table);
     }
   } finally {
     flushing = false;
   }
   if (ok || failed) {
-    const tables = {};
     window.dispatchEvent(new CustomEvent('wadi:sync-done', { detail: { ok, failed } }));
+    if (failed) window.dispatchEvent(new CustomEvent('wadi:sync-failed', { detail: { failed } }));
     if (ok) await dropAllCaches();
   }
   paint();
@@ -381,7 +454,63 @@ async function pendingCount() {
 }
 
 /* ---------------- status bar ---------------- */
-let bar = null, pendingN = 0, syncing = false;
+let bar = null, pendingN = 0, syncing = false, failedN = 0;
+
+async function failedItems() {
+  try {
+    const items = await dbAll(ST_E);
+    return items.filter(x => x && x.q && x.err);
+  } catch (e) { return []; }
+}
+const TABLE_AR = {
+  invoices: 'فاتورة', invoice_lines: 'بنود فاتورة', expenses: 'مصروف', payments: 'دفعة',
+  journals: 'قيد يومية', journal_lines: 'بنود قيد', accounts: 'حساب', cashboxes: 'خزنة',
+  customers: 'عميل', suppliers: 'مورد', products: 'صنف', stock_moves: 'حركة مخزن',
+  warehouses: 'مخزن', employees: 'موظف', attendance: 'حضور', leaves: 'إجازة', advances: 'سلفة',
+  advance_installments: 'قسط سلفة', budgets: 'موازنة', shipments: 'شحنة', shipment_items: 'بند شحنة',
+  supply_requests: 'طلب توريد', attachments: 'مرفق'
+};
+function failedPanel() {
+  const old = document.getElementById('wadiFailedPanel');
+  if (old) { old.remove(); return; }
+  failedItems().then(items => {
+    const box = document.createElement('div');
+    box.id = 'wadiFailedPanel';
+    box.setAttribute('dir', 'rtl');
+    box.style.cssText = 'position:fixed;left:50%;transform:translateX(-50%);bottom:calc(env(safe-area-inset-bottom) + 126px);z-index:46;max-width:92vw;width:min(420px,92vw);max-height:50vh;overflow:auto;background:#120b0b;color:#ecf7f3;border:1px solid #5b2323;border-radius:14px;padding:10px 12px;font:600 12.5px/1.6 Cairo,system-ui,sans-serif;box-shadow:0 16px 40px -12px #000';
+    const rows = items.map(it => {
+      const t = (it.q && it.q.table) || '';
+      const label = TABLE_AR[t] || t;
+      const when = new Date((it.err && it.err.at) || it.at || Date.now()).toLocaleString('ar-EG', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' });
+      const why = (it.err && it.err.why) || 'السيرفر رفض العملية';
+      return '<div style="border-top:1px solid #3a1c1c;padding:7px 0" data-qid="' + it.id + '">' +
+        '<div>' + label + ' — ' + when + '</div>' +
+        '<div style="color:#fca5a5;font-weight:700">' + why + '</div>' +
+        '<div style="display:flex;gap:6px;margin-top:5px">' +
+        '<button data-retry="' + it.id + '" style="flex:1;padding:6px;border-radius:9px;border:1px solid #1e3d37;background:#0b1b18;color:#2ee6a8;font:inherit;cursor:pointer">جرّب تاني</button>' +
+        '<button data-drop="' + it.id + '" style="flex:1;padding:6px;border-radius:9px;border:1px solid #5b2323;background:#1b0d0d;color:#fca5a5;font:inherit;cursor:pointer">شيلها من القائمة</button>' +
+        '</div></div>';
+    }).join('');
+    box.innerHTML = '<div style="font-weight:800;margin-bottom:4px">عمليات مأوصلتش للسيرفر (' + items.length + ')</div>' +
+      '<div style="color:#c8b7b7;font-weight:600;margin-bottom:4px">دي حاجات اتحفظت على الجهاز بس السيرفر رفضها. جرّبها تاني أو شيلها.</div>' +
+      (rows || '<div style="color:#c8b7b7">مفيش حاجة</div>');
+    box.addEventListener('click', async (ev) => {
+      const b = ev.target.closest('button');
+      if (!b) return;
+      if (b.dataset.retry) {
+        const id = Number(b.dataset.retry);
+        const rec = await dbGet(ST_E, id);
+        if (rec) { delete rec.err; await dbPut(ST_E, rec, id); }
+        box.remove(); await flush(); failedPanel();
+      } else if (b.dataset.drop) {
+        await dbDel(ST_E, Number(b.dataset.drop));
+        box.remove(); paint();
+      }
+    });
+    document.body.appendChild(box);
+  });
+}
+
 function paint() {
   if (!document.body) return;
   if (!bar) {
@@ -392,15 +521,20 @@ function paint() {
     styleBar();
   }
   const off = !navigator.onLine;
-  pendingCount().then(n => {
-    pendingN = n;
-    if (!off && !n && !syncing) { bar.style.display = 'none'; return; }
+  Promise.all([pendingCount(), failedItems()]).then(([n, fails]) => {
+    pendingN = n; failedN = fails.length;
+    if (!off && !n && !failedN && !syncing) { bar.style.display = 'none'; return; }
     bar.style.display = 'flex';
-    let txt, dot;
-    if (syncing) { txt = 'جاري مزامنة ' + n + ' عملية…'; dot = '#2ee6a8'; }
+    let txt, dot, bg = 'rgba(11,27,24,.96)', bd = '#1e3d37';
+    if (failedN) { txt = failedN + ' عملية مأوصلتش للسيرفر — دوس تشوف'; dot = '#ef4444'; bg = 'rgba(27,13,13,.97)'; bd = '#5b2323'; }
+    else if (syncing) { txt = 'جاري مزامنة ' + n + ' عملية…'; dot = '#2ee6a8'; }
     else if (off && n) { txt = 'بدون نت — ' + n + ' عملية محفوظة على الجهاز وهتتزامن لوحدها'; dot = '#f5b942'; }
     else if (off) { txt = 'بدون نت — بتشوف آخر بيانات محفوظة على الجهاز'; dot = '#f5b942'; }
     else { txt = n + ' عملية مستنية المزامنة'; dot = '#2ee6a8'; }
+    bar.style.background = bg; bar.style.borderColor = bd;
+    bar.style.pointerEvents = failedN ? 'auto' : 'none';
+    bar.style.cursor = failedN ? 'pointer' : 'default';
+    bar.onclick = failedN ? failedPanel : null;
     bar.innerHTML = '<span style="width:8px;height:8px;border-radius:50%;background:' + dot + ';flex:none"></span><span>' + txt + '</span>';
   });
 }
