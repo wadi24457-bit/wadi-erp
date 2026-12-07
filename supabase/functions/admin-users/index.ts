@@ -1,4 +1,6 @@
 // WADI ERP - admin user management (Super Admin / users.manage only)
+// 2026-12-07: a users.manage holder can no longer reset or modify a super_admin /
+// owner account, and cannot assign those roles. Only super_admin can touch them.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
 const cors = {
@@ -9,6 +11,21 @@ const cors = {
 
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { ...cors, "Content-Type": "application/json" } });
+}
+
+
+const HIGH_ROLES = ["super_admin", "owner"];
+
+// Load the target profile and refuse when a non-super_admin is aiming at a
+// super_admin / owner account. admin-users runs with the service role, so no
+// RLS policy or trigger can see the caller: the check has to live here.
+async function guardTarget(admin: any, id: string, me: any) {
+  const { data: target } = await admin.from("profiles").select("role").eq("id", id).maybeSingle();
+  if (!target) return { error: json({ error: "target not found" }, 404) };
+  if (HIGH_ROLES.includes(target.role) && me.role !== "super_admin") {
+    return { error: json({ error: "forbidden: only super_admin can modify this account" }, 403) };
+  }
+  return { target };
 }
 
 Deno.serve(async (req) => {
@@ -40,7 +57,7 @@ Deno.serve(async (req) => {
     if (action === "create_user") {
       const { email, password, full_name, role, permissions, phone } = body;
       if (!email || !password || !full_name || !role) return json({ error: "missing fields" }, 400);
-      if (role === "super_admin" && me.role !== "super_admin") return json({ error: "only super_admin can create super_admin" }, 403);
+      if (HIGH_ROLES.includes(role) && me.role !== "super_admin") return json({ error: "only super_admin can create this role" }, 403);
       const { data: created, error } = await admin.auth.admin.createUser({
         email, password, email_confirm: true, user_metadata: { full_name },
       });
@@ -64,7 +81,9 @@ Deno.serve(async (req) => {
     if (action === "update_user") {
       const { id, role, permissions, is_active, full_name, phone } = body;
       if (!id) return json({ error: "missing id" }, 400);
-      if (role === "super_admin" && me.role !== "super_admin") return json({ error: "only super_admin can grant super_admin" }, 403);
+      const guard = await guardTarget(admin, id, me);
+      if (guard.error) return guard.error;
+      if (HIGH_ROLES.includes(role) && me.role !== "super_admin") return json({ error: "only super_admin can assign this role" }, 403);
       const patch: any = {};
       if (role !== undefined) patch.role = role;
       if (permissions !== undefined) patch.permissions = permissions;
@@ -80,6 +99,8 @@ Deno.serve(async (req) => {
     if (action === "reset_password") {
       const { id, password } = body;
       if (!id || !password) return json({ error: "missing fields" }, 400);
+      const guard = await guardTarget(admin, id, me);
+      if (guard.error) return guard.error;
       const { error } = await admin.auth.admin.updateUserById(id, { password });
       if (error) return json({ error: error.message }, 400);
       await admin.from("audit_log").insert({ user_id: user.id, action: "reset_password", table_name: "profiles", record_id: id });
@@ -91,3 +112,4 @@ Deno.serve(async (req) => {
     return json({ error: String(e?.message ?? e) }, 500);
   }
 });
+
